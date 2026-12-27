@@ -227,11 +227,11 @@ def load_fast_allsky_sector():
             obs_collection="TESS", dataproduct_type="timeseries",
             provenance_name="SPOC", sequence_number=sector
         ),
-        timeout_sec=25
+        timeout_sec=60
     )
     tics = list(dict.fromkeys([int(str(x).strip()) for x in obs["target_name"] if str(x).strip().isdigit()]))
     np.random.shuffle(tics)
-    tics = tics[:400]
+    tics = tics[:1000]
     safe_print(f" -> Loaded {len(tics)} active SPOC targets from Sector {sector}!")
     return tics
 
@@ -274,7 +274,7 @@ while True:
         ra_star = float(hdr.get("RA_OBJ", 0.0) or 0.0)
         dec_star = float(hdr.get("DEC_OBJ", 0.0) or 0.0)
 
-        if r_star > 2.5:
+        if r_star > 1.8 or teff > 6300.0:
             continue
 
         lc_raw = lcs.stitch().remove_nans().remove_outliers(sigma=5.0)
@@ -295,7 +295,7 @@ while True:
         best_dur = float(bls.duration_at_max_power.value) * 24.0
         best_depth = float(bls.depth_at_max_power)
 
-        if best_power < 0.016 or best_depth < 0.0005 or best_depth > 0.03:
+        if best_power < 0.025 or best_depth < 0.0008 or best_depth > 0.025:
             continue
 
         cycle_num = np.round((lc_flat.time.value - best_t0) / best_per).astype(int)
@@ -311,6 +311,9 @@ while True:
         if d_odd <= 0 or d_even <= 0 or (max(d_odd, d_even) / min(d_odd, d_even)) > 1.28:
             continue
 
+        oot_mask = np.abs(folded.time.value * 24.0) > (best_dur * 1.2)
+        if np.any(oot_mask) and np.nanstd(folded.flux.value[oot_mask]) > (best_depth * 0.85):
+            continue
         f_sec = lc_flat.fold(period=best_per, epoch_time=best_t0 + 0.5 * best_per)
         in_sec = np.abs(f_sec.time.value * 24.0) <= (best_dur * 0.45)
         if np.any(in_sec) and (1.0 - np.nanmedian(f_sec.flux.value[in_sec])) > (best_depth * 0.30):
