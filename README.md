@@ -103,7 +103,7 @@ Independent astronomical research and open-source pipeline development require c
 
 If you use, fork, or reference this pipeline in your research or projects, please cite the archived CERN/Zenodo release:
 
-> Hendika Arif M. (2026). *Automated NASA TESS Exoplanet & Eclipsing Binary Hunting Pipeline (V11.0)*. Zenodo. https://doi.org/10.5281/zenodo.25630241
+> Hendika Arif M. (2026). *Automated NASA TESS Exoplanet & Eclipsing Binary Hunting Pipeline (V11.2)*. Zenodo. https://doi.org/10.5281/zenodo.25630241
 
 ---
 
