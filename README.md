@@ -4,7 +4,7 @@
 
 <br/>
 
-<img src="https://img.shields.io/badge/NASA_TESS-EXOPLANET_HUNTER_V11.0-09090b?style=flat-square&logo=nasa&logoColor=fbbf24&labelColor=020205" />
+<img src="https://img.shields.io/badge/NASA_TESS-EXOPLANET_HUNTER_V11.2-09090b?style=flat-square&logo=nasa&logoColor=fbbf24&labelColor=020205" />
 <img src="https://img.shields.io/badge/UNCATALOGED_CANDIDATES-3_LOGGED-09090b?style=flat-square&labelColor=020205" />
 <img src="https://img.shields.io/badge/PYTHON-3.10%2B-09090b?style=flat-square&logo=python&logoColor=fbbf24&labelColor=020205" />
 <a href="https://doi.org/10.5281/zenodo.25630241"><img src="https://zenodo.org/badge/github/1507850333.svg" alt="DOI" /></a>
@@ -12,7 +12,7 @@
 
 </div>
 
-# Automated NASA TESS Exoplanet & Eclipsing Binary Hunting Pipeline (V11.0)
+# Automated NASA TESS Exoplanet & Eclipsing Binary Hunting Pipeline (V11.2)
 
 > *"Sooner or later, either we find them or they find us."*
 
@@ -32,7 +32,7 @@ Developed and maintained by **Hendika Arif M.** ([ORCID: `0009-0006-9543-6975`](
 
 ---
 
-## Core Scientific Capabilities (V11.0)
+## Core Scientific Capabilities (V11.2)
 
 * **Global NASA Archive Exclusion Shield:** Automatically cross-matches and excludes **4,578+ Confirmed Exoplanets** (`pscomppars`) and **7,841+ Official NASA TOIs** (`toi`) before downloading light curves to guarantee zero duplicate claims.
 * **Multi-Sector Stitching & Detrending:** Combines multiple TESS observation sectors (`SPOC` & `QLP` cadences) via `lightkurve` and flattens intrinsic stellar variability using Savitzky-Golay filtering.
