@@ -1,0 +1,2 @@
+TIC_ID,Classification,ESI_Score,Biosphere_Potential,Sectors,Period_Days,Epoch_BTJD,Duration_Hrs,Depth_Pct,Est_Radius_REarth,Est_Mass_MEarth,Est_Temp_K,Insolation_Earth,Escape_Vel_kms,Host_Teff_K,Host_Rad_RSun,Tmag,RA_Deg,Dec_Deg,BLS_Power
+TIC 189814368,UNCLAIMED_EXOPLANET,0.033,NON_HABITABLE_THERMAL,S60+S73,2.79281,2937.36863,1.92,0.346%,6.16,29.05,1407,651.04,24.3,5820,0.96,9.95,94.66711,44.77122,4366.5875
