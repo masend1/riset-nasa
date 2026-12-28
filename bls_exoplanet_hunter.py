@@ -33,7 +33,7 @@ def fetch_with_timeout(fn, timeout_sec=20):
         ex.shutdown(wait=False)
         raise e
 
-safe_print("=== BLS EXOPLANET HUNTER V11.0 (DEEP BIOSPHERE & HABITABILITY EDITION) ===")
+safe_print("=== BLS EXOPLANET HUNTER V11.2 (ULTRA-STRICT TEXTBOOK TRANSIT & EXTREME WORLD EDITION) ===")
 safe_print("Syncing global NASA Exoplanet Archive (Confirmed Planets + Official TOIs)...")
 
 CONFIRMED_TICS = set()
@@ -314,6 +314,13 @@ while True:
         oot_mask = np.abs(folded.time.value * 24.0) > (best_dur * 1.2)
         if np.any(oot_mask) and np.nanstd(folded.flux.value[oot_mask]) > (best_depth * 0.85):
             continue
+        oot_mask = np.abs(folded.time.value * 24.0) > (best_dur * 1.2)
+        if np.any(oot_mask):
+            oot_std = float(np.nanstd(folded.flux.value[oot_mask]))
+            n_in = max(int(np.sum(in_tr)), 1)
+            snr_transit = (best_depth / max(oot_std, 1e-6)) * np.sqrt(n_in)
+            if oot_std > (best_depth * 0.45) or snr_transit < 6.5:
+                continue
         f_sec = lc_flat.fold(period=best_per, epoch_time=best_t0 + 0.5 * best_per)
         in_sec = np.abs(f_sec.time.value * 24.0) <= (best_dur * 0.45)
         if np.any(in_sec) and (1.0 - np.nanmedian(f_sec.flux.value[in_sec])) > (best_depth * 0.30):
@@ -327,7 +334,13 @@ while True:
             continue
 
         is_hz = (180.0 <= t_eq <= 335.0) and (rp_rearth <= 2.8)
-        label = "HABITABLE_BIOSPHERE" if is_hz else "UNCLAIMED_EXOPLANET"
+        is_extreme = (t_eq >= 1500.0) or (rp_rearth <= 1.6 and t_eq >= 900.0)
+        if is_hz:
+            label = "HABITABLE_BIOSPHERE"
+        elif is_extreme:
+            label = "EXTREME_ALIEN_WORLD"
+        else:
+            label = "UNCLAIMED_EXOPLANET"
 
         out_png = generate_v11_hd_report(
             tic_id, lc_flat, bls, best_per, best_t0, best_dur, best_depth,
