@@ -12,7 +12,7 @@
 
 </div>
 
-# Automated NASA TESS Exoplanet & Eclipsing Binary Hunting Pipeline (V11.2)
+# Automated NASA TESS Exoplanet & Eclipsing Binary Hunting Pipeline (V12)
 
 > *"Sooner or later, either we find them or they find us."*
 
@@ -22,17 +22,9 @@ Developed and maintained by **Hendika Arif M.** ([ORCID: `0009-0006-9543-6975`](
 
 ---
 
-## Featured Candidate Diagnostic Plot (`TIC 286204798`)
-
-<div align="center">
-  <img src="V9_CANDIDATE_TIC_286204798_S83.png" alt="TIC 286204798 4-Panel Transit Diagnostic" width="92%" />
-  <br/>
-  <sub><b>Figure 1:</b> Multi-panel phase-folded transit detection, BLS periodogram peak (<code>P = 4.54418 d</code>), and odd/even eclipse vetting for uncataloged candidate <b>TIC 286204798</b> (Sector 83).</sub>
-</div>
-
 ---
 
-## Core Scientific Capabilities (V11.2)
+## Core Scientific Capabilities (V12)
 
 * **Global NASA Archive Exclusion Shield:** Automatically cross-matches and excludes **4,578+ Confirmed Exoplanets** (`pscomppars`) and **7,841+ Official NASA TOIs** (`toi`) before downloading light curves to guarantee zero duplicate claims.
 * **Multi-Sector Stitching & Detrending:** Combines multiple TESS observation sectors (`SPOC` & `QLP` cadences) via `lightkurve` and flattens intrinsic stellar variability using Savitzky-Golay filtering.
@@ -53,14 +45,6 @@ Developed and maintained by **Hendika Arif M.** ([ORCID: `0009-0006-9543-6975`](
 ```
 
 ---
-
-## Logged Uncataloged Candidates
-
-| Target ID | TESS Sector | Orbital Period | Transit Depth | Diagnostic Plot | Status |
-| :--- | :---: | :---: | :---: | :--- | :--- |
-| **TIC 286204798** | Sector 83 | `4.54418 d` | `~0.19%` | [`V9_CANDIDATE_TIC_286204798_S83.png`](V9_CANDIDATE_TIC_286204798_S83.png) | Submitted to ExoFOP-TESS (`ESD-4257`) |
-| **TIC 142607687** | Sector 87 | `2.65184 d` | `~0.12%` | [`V9_CANDIDATE_TIC_142607687_S87.png`](V9_CANDIDATE_TIC_142607687_S87.png) | Logged & Publicly Archived |
-| **TIC 78712480** | Sector 90 | `2.23892 d` | `~0.35%` | [`V9_CANDIDATE_TIC_78712480_S90.png`](V9_CANDIDATE_TIC_78712480_S90.png) | Logged & Publicly Archived |
 
 ---
 
