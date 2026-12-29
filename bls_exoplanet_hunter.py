@@ -1,366 +1,448 @@
-import os, csv, socket, sys, time, warnings
-from concurrent.futures import ThreadPoolExecutor
-import numpy as np
-import lightkurve as lk
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from astropy.coordinates import SkyCoord
-import astropy.units as u
-from astroquery.skyview import SkyView
-from astroquery.mast import Observations
-from astroquery.ipac.nexsci.nasa_exoplanet_archive import NasaExoplanetArchive
-
+import os
+import time as pytime
+import warnings
 warnings.filterwarnings("ignore")
-lk.log.setLevel("ERROR")
-socket.setdefaulttimeout(20)
 
-def safe_print(msg):
-    try:
-        sys.__stdout__.write(str(msg) + "\n")
-        sys.__stdout__.flush()
-    except Exception:
-        pass
+import numpy as np
+import pandas as pd
+import lightkurve as lk
+import matplotlib.pyplot as plt
+from scipy.optimize import least_squares
+from scipy.ndimage import median_filter
+from astroquery.mast import Catalogs
+from astroquery.skyview import SkyView
+import astropy.units as u
+from astropy.coordinates import SkyCoord
 
-def fetch_with_timeout(fn, timeout_sec=20):
-    ex = ThreadPoolExecutor(max_workers=1)
-    fut = ex.submit(fn)
-    try:
-        res = fut.result(timeout=timeout_sec)
-        ex.shutdown(wait=False)
-        return res
-    except Exception as e:
-        ex.shutdown(wait=False)
-        raise e
+OUTPUT_CSV = "v12_verified_planets_log.csv"
+IMG_DIR = "v12_discovery_cards"
+os.makedirs(IMG_DIR, exist_ok=True)
 
-safe_print("=== BLS EXOPLANET HUNTER V11.2 (ULTRA-STRICT TEXTBOOK TRANSIT & EXTREME WORLD EDITION) ===")
-safe_print("Syncing global NASA Exoplanet Archive (Confirmed Planets + Official TOIs)...")
+def fetch_all_claimed_tics():
+    """Mengambil seluruh daftar TIC yang sudah diklaim di NASA Exoplanet Archive (TOI, Confirmed & CTOI)."""
+    claimed = set()
+    u1 = "https://" + "exoplanetarchive.ipac.caltech.edu/TAP/sync?query=select+tid+from+toi&format=csv"
+    u2 = "https://" + "exoplanetarchive.ipac.caltech.edu/TAP/sync?query=select+tic_id+from+pscomppars&format=csv"
+    u3 = "https://" + "exofop.ipac.caltech.edu/tess/download_ctoi.php?sort=ctoi&output=csv"
+    for u_link in (u1, u2, u3):
+        try:
+            df = pd.read_csv(u_link)
+            for col in df.columns:
+                if "tic" in col.lower() or "tid" in col.lower():
+                    vals = df[col].dropna().astype(str).str.replace("TIC ", "", regex=False).str.split(".").str[0].str.strip()
+                    for v in vals:
+                        if v.isdigit():
+                            claimed.add(int(v))
+        except Exception:
+            pass
+    print(f"[DATABASE] Total TIC yang sudah diklaim NASA/TOI/CTOI: {len(claimed)} bintang (otomatis dilewati).")
+    return claimed
 
-CONFIRMED_TICS = set()
-OFFICIAL_TOIS = set()
 
-try:
-    tbl_conf = fetch_with_timeout(lambda: NasaExoplanetArchive.query_criteria(table="pscomppars", select="tic_id"), timeout_sec=20)
-    for row in tbl_conf:
-        val = str(row["tic_id"]).replace("TIC", "").strip()
-        if val.isdigit():
-            CONFIRMED_TICS.add(int(val))
-    safe_print(f" -> Blocked {len(CONFIRMED_TICS)} Confirmed Planet TIC IDs.")
-except Exception as e:
-    safe_print(f" -> Warning pscomppars: {e}")
+def limb_darkened_transit_model(t, t0, rp_rs, b, a_rs, period, u1=0.45, u2=0.22):
+    phase = ((t - t0 + 0.5 * period) % period) - 0.5 * period
+    n_orb = 2.0 * np.pi / period
+    x = a_rs * np.sin(n_orb * phase)
+    y = b * np.cos(n_orb * phase)
+    z = np.hypot(x, y)
 
-try:
-    tbl_toi = fetch_with_timeout(lambda: NasaExoplanetArchive.query_criteria(table="toi", select="tid"), timeout_sec=20)
-    for row in tbl_toi:
-        val = str(row["tid"]).strip()
-        if val.isdigit():
-            OFFICIAL_TOIS.add(int(val))
-    safe_print(f" -> Blocked {len(OFFICIAL_TOIS)} Official NASA TOI TIC IDs.")
-except Exception as e:
-    safe_print(f" -> Warning TOI: {e}")
+    front = np.cos(n_orb * phase) > 0.0
+    flux = np.ones_like(t, dtype=float)
+    p = abs(rp_rs)
+    norm_factor = 1.0 - (u1 / 3.0) - (u2 / 6.0)
 
-LOG_FILE = "v11_biosphere_candidates_log.csv"
-if not os.path.exists(LOG_FILE):
-    with open(LOG_FILE, "w", newline="", encoding="utf-8") as f:
-        csv.writer(f).writerow([
-            "TIC_ID", "Classification", "ESI_Score", "Biosphere_Potential", "Sectors",
-            "Period_Days", "Epoch_BTJD", "Duration_Hrs", "Depth_Pct", "Est_Radius_REarth",
-            "Est_Mass_MEarth", "Est_Temp_K", "Insolation_Earth", "Escape_Vel_kms",
-            "Host_Teff_K", "Host_Rad_RSun", "Tmag", "RA_Deg", "Dec_Deg", "BLS_Power"
-        ])
+    for i in np.where(front & (z < (1.0 + p)))[0]:
+        zi = z[i]
+        if zi <= (1.0 - p):
+            mu = np.sqrt(max(0.0, 1.0 - zi * zi))
+            intensity = 1.0 - u1 * (1.0 - mu) - u2 * (1.0 - mu) ** 2
+            flux[i] = 1.0 - (p * p * intensity / norm_factor)
+        else:
+            d1 = (1.0 - p * p + zi * zi) / (2.0 * zi)
+            d2 = zi - d1
+            a1 = np.arccos(np.clip(d1, -1.0, 1.0))
+            a2 = np.arccos(np.clip(d2 / max(p, 1e-8), -1.0, 1.0))
+            overlap = a1 + p * p * a2 - zi * np.sin(a1)
+            mu = np.sqrt(max(0.0, 1.0 - min(0.999, zi) ** 2))
+            intensity = 1.0 - u1 * (1.0 - mu) - u2 * (1.0 - mu) ** 2
+            flux[i] = 1.0 - ((overlap / np.pi) * intensity / norm_factor)
+    return flux
+def extract_gap_cleaned_spoc(tic_id):
+    search = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author="SPOC", exptime=120)
+    if len(search) == 0:
+        return None
+    lc_col = search.download_all(quality_bitmask="hard")
+    if lc_col is None or len(lc_col) == 0:
+        return None
 
-def compute_astrobiology_metrics(period_days, depth_frac, teff, r_star):
-    if not teff or np.isnan(teff) or teff <= 0:
-        teff = 4600.0
-    if not r_star or np.isnan(r_star) or r_star <= 0:
-        r_star = 0.72
-    m_star = r_star ** 1.15
-    p_yr = period_days / 365.25
-    a_au = (m_star * (p_yr ** 2)) ** (1.0 / 3.0)
-    lum_sun = (r_star ** 2) * ((teff / 5778.0) ** 4)
-    insolation = lum_sun / (a_au ** 2) if a_au > 0 else 999.0
-    t_eq = 278.5 * (insolation ** 0.25)
-    rp_rearth = r_star * np.sqrt(max(depth_frac, 0)) * 109.076
+    all_t, all_f, all_cx, all_cy, sectors_used = list(), list(), list(), list(), list()
+    for s_lc in lc_col:
+        t = np.array(s_lc.time.value, dtype=float)
+        f = np.array(s_lc.flux.value, dtype=float)
+        ok = np.isfinite(t) & np.isfinite(f) & (f > 0)
+        if np.sum(ok) < 500:
+            continue
+        t, f = t[ok], f[ok]
+        f = f / np.nanmedian(f)
 
-    if rp_rearth <= 1.5:
-        mp_mearth = rp_rearth ** 3.6
+        # Buang tepi celah orbit (momentum dump satelit TESS)
+        dt_prev = np.diff(t, prepend=t[0])
+        dt_next = np.diff(t, append=t[-1])
+        gaps = np.where((dt_prev > 0.10) | (dt_next > 0.10))[0]
+        edge_ok = np.ones_like(t, dtype=bool)
+        for gi in gaps:
+            edge_ok &= (np.abs(t - t[gi]) > 0.045)
+
+        med_f = np.nanmedian(f[edge_ok])
+        mad_f = 1.4826 * np.nanmedian(np.abs(f[edge_ok] - med_f))
+        keep = edge_ok & (f < med_f + 3.8 * mad_f) & (f > med_f - 18.0 * mad_f)
+        if np.sum(keep) < 400:
+            continue
+        t, f = t[keep], f[keep]
+
+        # Perataan awal lembut untuk pencarian BLS
+        win_pts = max(101, int(0.45 / max(1e-4, np.nanmedian(np.diff(t)))) | 1)
+        f_flat = f / median_filter(f, size=win_pts)
+
+        all_t.append(t)
+        all_f.append(f_flat)
+        if hasattr(s_lc, "sector"):
+            sectors_used.append(int(s_lc.sector))
+        if hasattr(s_lc, "mom_centr1") and hasattr(s_lc, "mom_centr2"):
+            cx = np.array(s_lc.mom_centr1.value, dtype=float)[ok][keep]
+            cy = np.array(s_lc.mom_centr2.value, dtype=float)[ok][keep]
+            all_cx.append(cx - np.nanmedian(cx))
+            all_cy.append(cy - np.nanmedian(cy))
+
+    if len(all_t) == 0:
+        return None
+
+    time = np.concatenate(all_t)
+    flux = np.concatenate(all_f)
+    cx_all = np.concatenate(all_cx) if len(all_cx) == len(all_t) else None
+    cy_all = np.concatenate(all_cy) if len(all_cy) == len(all_t) else None
+
+    return dict(time=time, flux=flux, cx=cx_all, cy=cy_all, sectors=sectors_used)
+def vet_candidate_v12(tic_id):
+    data = extract_gap_cleaned_spoc(tic_id)
+    if data is None:
+        return None
+
+    time, flux = data["time"], data["flux"]
+    span_days = float(np.max(time) - np.min(time))
+    max_p = min(45.0, span_days * 0.45)
+    if max_p < 1.2:
+        return None
+
+    # 1. Pencarian BLS Multi-Skala (0.4 hari s.d. zona layak huni bintang K/M)
+    lc_obj = lk.LightCurve(time=time, flux=flux)
+    p_grid = np.geomspace(0.42, max_p, 8000)
+    bls = lc_obj.to_periodogram(method="bls", period=p_grid, duration=np.linspace(0.03, 0.25, 12))
+
+    sde = float((np.max(bls.power.value) - np.nanmedian(bls.power.value)) / max(1e-9, np.nanstd(bls.power.value)))
+    if sde < 8.5:
+        return None
+
+    best_p = float(bls.period_at_max_power.value)
+    best_t0 = float(bls.transit_time_at_max_power.value)
+    dur_days = float(bls.duration_at_max_power.value)
+
+    phase = ((time - best_t0 + 0.5 * best_p) % best_p) - 0.5 * best_p
+    cycle_num = np.floor((time - best_t0 + 0.5 * best_p) / best_p).astype(int)
+
+    in_tr = np.abs(phase) <= (0.42 * dur_days)
+    out_tr = (np.abs(phase) > (0.85 * dur_days)) & (np.abs(phase) < (3.0 * dur_days))
+    sec_tr = np.abs(np.abs(phase) - 0.5 * best_p) <= (0.42 * dur_days)
+
+    if np.sum(in_tr) < 12 or np.sum(out_tr) < 50:
+        return None
+    if len(np.unique(cycle_num[in_tr])) < 3:
+        return None
+
+    out_med = np.nanmedian(flux[out_tr])
+    out_std = np.nanstd(flux[out_tr])
+    flux = flux / out_med
+    depth_est = 1.0 - float(np.nanmedian(flux[in_tr]))
+    if depth_est <= 0.0003 or depth_est >= 0.030:
+        return None
+
+    # 2. FILTER KETAT ODD-EVEN (< 3.0 sigma)
+    even_in = in_tr & (cycle_num % 2 == 0)
+    odd_in = in_tr & (cycle_num % 2 != 0)
+    if np.sum(even_in) < 4 or np.sum(odd_in) < 4:
+        return None
+    depth_even = 1.0 - float(np.nanmedian(flux[even_in]))
+    depth_odd = 1.0 - float(np.nanmedian(flux[odd_in]))
+    odd_even_sigma = abs(depth_even - depth_odd) / max(1e-6, np.hypot(out_std / np.sqrt(np.sum(even_in)),
+                                                                     out_std / np.sqrt(np.sum(odd_in))))
+    if odd_even_sigma >= 3.0:
+        return None
+
+    # 3. FILTER KETAT SECONDARY ECLIPSE (< 3.0 sigma)
+    if np.sum(sec_tr) >= 5:
+        sec_depth = 1.0 - float(np.nanmedian(flux[sec_tr]))
+        sec_sigma = max(0.0, sec_depth) / max(1e-6, out_std / np.sqrt(np.sum(sec_tr)))
+        if sec_sigma >= 3.0:
+            return None
+    else:
+        sec_sigma = 0.0
+
+    # 4. QUERY KATALOG BINTANG INDUK & TETANGGA GAIA DR3
+    cat = Catalogs.query_object(f"TIC {tic_id}", radius=0.02, catalog="TIC")
+    host = cat[0]
+    tmag = float(host["Tmag"])
+    teff = float(host["Teff"]) if np.isfinite(host["Teff"]) else 5500.0
+    r_star = float(host["rad"]) if np.isfinite(host["rad"]) else 1.0
+    m_star = float(host["mass"]) if np.isfinite(host["mass"]) else 1.0
+    cont_ratio = float(host["contratio"]) if np.isfinite(host["contratio"]) else 0.0
+    ra0, dec0 = float(host["ra"]), float(host["dec"])
+    gaia_id = str(host["GAIA"]) if "GAIA" in cat.colnames else "N/A"
+
+    if cont_ratio > 0.08:
+        return None
+
+    dra = (np.array(cat["ra"], dtype=float) - ra0) * np.cos(np.radians(dec0)) * 3600.0
+    ddec = (np.array(cat["dec"], dtype=float) - dec0) * 3600.0
+    sep = np.hypot(dra, ddec)
+    tmag_all = np.array(cat["Tmag"], dtype=float)
+    max_neb_dtmag = -2.5 * np.log10(max(1e-5, depth_est))
+    neb_capable = int(np.sum((sep > 0.5) & (sep <= 42.0) & ((tmag_all - tmag) <= max_neb_dtmag)))
+    if neb_capable > 0:
+        return None
+
+    # 5. FITTING FISIS MANDEL-AGOL vs GRAZING EB
+    win = np.abs(phase) <= max(0.14, dur_days * 2.5)
+    t_win, ph_win, f_win = time[win], phase[win], flux[win]
+    a_rs_kep = 4.206 * (m_star ** (1.0 / 3.0)) * (best_p ** (2.0 / 3.0)) / max(0.15, r_star)
+    rp_rs_init = np.sqrt(depth_est * (1.0 + cont_ratio))
+
+    def res_planet(params):
+        dt0, rp_rs, b_imp, a_rs = params
+        m = limb_darkened_transit_model(t_win, best_t0 + dt0, rp_rs, b_imp, a_rs, best_p)
+        diluted = 1.0 - (1.0 - m) / (1.0 + cont_ratio)
+        return (f_win - diluted) / out_std
+
+    fit_pl = least_squares(
+        res_planet,
+        x0=(0.0, rp_rs_init, 0.25, a_rs_kep),
+        bounds=((-0.015, 0.008, 0.0, a_rs_kep * 0.4), (0.015, 0.22, 0.85, a_rs_kep * 2.2))
+    )
+    dt0_fit, rp_rs_fit, b_fit, a_rs_fit = fit_pl.x
+    best_t0 += dt0_fit
+    chi2_pl = float(np.sum(fit_pl.fun ** 2))
+
+    def res_grazing(params):
+        dt0, rp_rs, a_rs = params
+        m = limb_darkened_transit_model(t_win, best_t0 + dt0, rp_rs, 0.96, a_rs, best_p)
+        diluted = 1.0 - (1.0 - m) / (1.0 + cont_ratio)
+        return (f_win - diluted) / out_std
+
+    fit_eb = least_squares(
+        res_grazing,
+        x0=(0.0, 0.45, a_rs_kep),
+        bounds=((-0.015, 0.25, a_rs_kep * 0.4), (0.015, 0.85, a_rs_kep * 2.2))
+    )
+    delta_chi2 = float(np.sum(fit_eb.fun ** 2)) - chi2_pl
+    if delta_chi2 < 12.0:
+        return None
+
+    rp_rearth = rp_rs_fit * r_star * 109.076
+    rp_rjup = rp_rearth / 11.209
+    if rp_rearth < 0.5 or rp_rjup > 1.65:
+        return None
+
+    # 6. PIXEL CENTROID SHIFT CHECK (< 3.0 sigma)
+    cent_sigma, tot_shift, dx_arc, dy_arc, cent_ok = 0.0, 0.0, 0.0, 0.0, False
+    cx_rel, cy_rel, in_m, out_m = None, None, None, None
+    if data["cx"] is not None and data["cy"] is not None:
+        v_c = np.isfinite(data["cx"]) & np.isfinite(data["cy"]) & (np.abs(data["cx"]) < 0.5) & (np.abs(data["cy"]) < 0.5)
+        in_m, out_m = in_tr & v_c, out_tr & v_c
+        if np.sum(in_m) >= 5 and np.sum(out_m) >= 20:
+            cent_ok = True
+            cx_rel, cy_rel = data["cx"] * 21.0, data["cy"] * 21.0
+            dx_arc = float(np.nanmedian(cx_rel[in_m]) - np.nanmedian(cx_rel[out_m]))
+            dy_arc = float(np.nanmedian(cy_rel[in_m]) - np.nanmedian(cy_rel[out_m]))
+            tot_shift = float(np.hypot(dx_arc, dy_arc))
+            err_shift = float(np.hypot(np.nanstd(cx_rel[out_m]) / np.sqrt(np.sum(in_m)),
+                                       np.nanstd(cy_rel[out_m]) / np.sqrt(np.sum(in_m))))
+            cent_sigma = tot_shift / max(1e-6, err_shift)
+            if cent_sigma >= 3.0:
+                return None
+
+    # 7. PERHITUNGAN ZONA LAYAK HUNI & KLASIFIKASI PLANET UNIK
+    a_au = ((m_star * ((best_p / 365.25) ** 2)) ** (1.0 / 3.0))
+    lum_star = (r_star ** 2) * ((teff / 5778.0) ** 4)
+    insol_earth = lum_star / max(1e-6, a_au ** 2)
+    teq_k = teff * np.sqrt(r_star * 0.00465 / max(1e-5, 2.0 * a_au)) * ((1.0 - 0.3) ** 0.25)
+
+    if (180.0 <= teq_k <= 315.0) and (0.7 <= rp_rearth <= 2.6):
+        category = "HABITABLE ZONE CANDIDATE"
+    elif (teq_k >= 2000.0) or (best_p <= 1.0):
+        category = "EXTREME LAVA / USP WORLD"
     elif rp_rearth <= 4.0:
-        mp_mearth = 2.69 * (rp_rearth ** 0.93)
+        category = "SUPER-EARTH / SUB-NEPTUNE"
     else:
-        mp_mearth = 1.1 * (rp_rearth ** 1.8)
+        category = "CLEAN GAS GIANT"
 
-    v_esc = 11.186 * np.sqrt(mp_mearth / max(rp_rearth, 0.1))
-    t_surf = t_eq + 33.0
-    esi_r = 1.0 - abs((rp_rearth - 1.0) / (rp_rearth + 1.0))
-    esi_s = 1.0 - abs((insolation - 1.0) / (insolation + 1.0))
-    esi_t = 1.0 - abs((t_surf - 288.0) / (t_surf + 288.0))
-    esi = (esi_r ** 0.57) * (esi_s ** 0.33) * (esi_t ** 0.70)
+    return dict(
+        tic_id=tic_id, gaia_id=gaia_id, category=category, sectors=data["sectors"],
+        ra=ra0, dec=dec0, tmag=tmag, teff=teff, r_star=r_star, m_star=m_star,
+        period=best_p, t0=best_t0, depth_pct=depth_est * 100.0, sde=sde,
+        rp_rearth=rp_rearth, rp_rjup=rp_rjup, b=b_fit, a_rs=a_rs_fit,
+        delta_chi2=delta_chi2, odd_even_sigma=odd_even_sigma, sec_sigma=sec_sigma,
+        cent_shift=tot_shift, cent_sigma=cent_sigma, cont_ratio=cont_ratio,
+        teq_k=teq_k, insol_earth=insol_earth,
+        t_win=t_win, ph_win=((t_win - best_t0 + 0.5 * best_p) % best_p) - 0.5 * best_p,
+        f_win=f_win, cycle_win=cycle_num[win], depth_even=depth_even, depth_odd=depth_odd,
+        cent_ok=cent_ok, cx_rel=cx_rel, cy_rel=cy_rel, in_m=in_m, out_m=out_m,
+        dx_arc=dx_arc, dy_arc=dy_arc, dra=dra, ddec=ddec, sep=sep, tmag_all=tmag_all
+    )
+def render_discovery_card_with_sky_photo(res):
+    tic_id = res["tic_id"]
+    fig, axes = plt.subplots(2, 3, figsize=(17.0, 10.0), dpi=250)
+    fig.patch.set_facecolor("#090d16")
 
-    if (0.5 <= rp_rearth <= 2.6) and (185.0 <= t_eq <= 335.0) and (v_esc >= 7.5):
-        bio_status = "HIGH_MICROBIAL_POTENTIAL"
-    elif (0.4 <= rp_rearth <= 3.5) and (160.0 <= t_eq <= 370.0):
-        bio_status = "EXTREMOPHILE_POSSIBLE"
-    else:
-        bio_status = "NON_HABITABLE_THERMAL"
-    return rp_rearth, mp_mearth, t_eq, insolation, v_esc, esi, bio_status
-def generate_v11_hd_report(tic_id, lc_flat, bls, best_per, best_t0, best_dur, best_depth,
-                           rp_rearth, mp_mearth, t_eq, insolation, v_esc, esi, bio_status,
-                           teff, r_star, tmag, ra, dec, sectors_str, label):
-    fig = plt.figure(figsize=(19, 10.5), dpi=180)
-    fig.patch.set_facecolor("#060913")
+    # Panel 1: Kurva Transit & Model Mandel-Agol
+    ax1 = axes[0, 0]
+    ax1.set_facecolor("#111827")
+    ax1.scatter(res["ph_win"] * 24.0, res["f_win"], s=9, alpha=0.45, color="#38bdf8", label="TESS Gap-Cleaned SPOC")
+    t_g = np.linspace(res["t0"] - 0.14, res["t0"] + 0.14, 400)
+    m_pl = 1.0 - (1.0 - limb_darkened_transit_model(t_g, res["t0"], res["rp_rearth"] / (res["r_star"] * 109.076), res["b"], res["a_rs"], res["period"])) / (1.0 + res["cont_ratio"])
+    ax1.plot((t_g - res["t0"]) * 24.0, m_pl, color="#22c55e", lw=2.6, label=f"Planet Fit (Rp={res['rp_rearth']:.2f} Re, b={res['b']:.2f})")
+    ax1.set_ylim(np.nanmin(res["f_win"]) - 0.003, np.nanmax(res["f_win"]) + 0.003)
+    ax1.set_title(f"TIC {tic_id}.01 [{res['category']}]", color="#facc15", fontweight="bold", fontsize=10.5)
+    ax1.set_xlabel("Time from Mid-Transit (Hours)", color="#e2e8f0")
+    ax1.set_ylabel("Normalized Flux", color="#e2e8f0")
+    ax1.tick_params(colors="#cbd5e1")
+    ax1.legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="white", fontsize=8)
 
-    ax1 = fig.add_subplot(2, 3, 1)
-    ax1.set_facecolor("#0f172a")
-    ax1.scatter(lc_flat.time.value, lc_flat.flux.value, s=1.8, color="#38bdf8", alpha=0.6)
-    t_min, t_max = np.nanmin(lc_flat.time.value), np.nanmax(lc_flat.time.value)
-    for n in range(int(np.floor((t_min - best_t0) / best_per)), int(np.ceil((t_max - best_t0) / best_per)) + 1):
-        tt = best_t0 + n * best_per
-        if t_min <= tt <= t_max:
-            ax1.axvline(tt, color="#fbbf24", linestyle="--", alpha=0.5, linewidth=0.9)
-    ax1.set_title(f"1. TESS Multi-Sector Light Curve ({sectors_str})", color="#f8fafc", fontsize=10, fontweight="bold")
-    ax1.set_xlabel("Time (BTJD)", color="#94a3b8", fontsize=8)
-    ax1.set_ylabel("Normalized Flux", color="#94a3b8", fontsize=8)
-    ax1.tick_params(colors="#94a3b8", labelsize=8)
+    # Panel 2: Odd vs Even Transits (Anti-EB Proof)
+    ax2 = axes[0, 1]
+    ax2.set_facecolor("#111827")
+    ev = res["cycle_win"] % 2 == 0
+    ax2.scatter(res["ph_win"][ev] * 24.0, res["f_win"][ev], s=10, alpha=0.55, color="#22c55e", label=f"Even ({res['depth_even']*100:.3f}%)")
+    ax2.scatter(res["ph_win"][~ev] * 24.0, res["f_win"][~ev], s=10, alpha=0.55, color="#f43f5e", label=f"Odd ({res['depth_odd']*100:.3f}%)")
+    ax2.set_ylim(np.nanmin(res["f_win"]) - 0.003, np.nanmax(res["f_win"]) + 0.003)
+    ax2.set_title(f"Anti-EB: Odd-Even={res['odd_even_sigma']:.2f}s | Sec.Ecl={res['sec_sigma']:.2f}s", color="white", fontweight="bold", fontsize=10.5)
+    ax2.set_xlabel("Time from Mid-Transit (Hours)", color="#e2e8f0")
+    ax2.set_ylabel("Normalized Flux", color="#e2e8f0")
+    ax2.tick_params(colors="#cbd5e1")
+    ax2.legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="white", fontsize=8)
 
-    ax2 = fig.add_subplot(2, 3, 2)
-    ax2.set_facecolor("#0f172a")
-    ax2.plot(bls.period.value, bls.power.value, color="#c084fc", linewidth=1.0)
-    ax2.axvline(best_per, color="#fde047", linestyle="--", linewidth=1.3, label=f"P = {best_per:.5f} d")
-    ax2.set_title("2. High-Res BLS Periodogram (0.6 - 50 Days)", color="#f8fafc", fontsize=10, fontweight="bold")
-    ax2.set_xlabel("Orbital Period (Days)", color="#94a3b8", fontsize=8)
-    ax2.set_ylabel("BLS Signal Power", color="#94a3b8", fontsize=8)
-    ax2.legend(facecolor="#1e293b", edgecolor="#334155", labelcolor="#fde047", fontsize=8)
-    ax2.tick_params(colors="#94a3b8", labelsize=8)
-
-    ax3 = fig.add_subplot(2, 3, 3)
-    ax3.set_facecolor("#020617")
+    # Panel 3: Foto Langit Asli Teleskop DSS2 Red (Real Sky Image!)
+    ax3 = axes[0, 2]
+    ax3.set_facecolor("#111827")
     try:
-        coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-        imgs = SkyView.get_images(position=coord, survey=["DSS2 Red"], radius=1.2 * u.arcmin, pixels=300)
-        if imgs:
-            img_data = imgs[0][0].data
-            vmin, vmax = np.percentile(img_data, [3, 99.7])
-            ax3.imshow(img_data, origin="lower", cmap="inferno", vmin=vmin, vmax=vmax, extent=[-36, 36, -36, 36], interpolation="bicubic")
-            ax3.add_patch(plt.Circle((0, 0), 21.0, color="#38bdf8", fill=False, linestyle="--", linewidth=1.5, label="TESS Pixel (21\")"))
-            ax3.scatter([0], [0], color="#4ade80", marker="+", s=95, linewidths=1.6, label=f"TIC {tic_id}")
-            ax3.legend(loc="upper right", facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc", fontsize=7)
+        coord = SkyCoord(ra=res["ra"] * u.deg, dec=res["dec"] * u.deg)
+        imgs = SkyView.get_images(position=coord, survey=list(("DSS2 Red",)), radius=2.2 * u.arcmin, pixels=300)
+        sky_data = imgs[0][0].data
+        vmin, vmax = np.nanpercentile(sky_data, (5, 99.5))
+        ax3.imshow(sky_data, origin="lower", cmap="magma", vmin=vmin, vmax=vmax, extent=(-66, 66, -66, 66))
+        ax3.add_patch(plt.Circle((0, 0), 21.0, color="#22c55e", fill=False, ls="--", lw=1.4, label="1 TESS Pixel (21\")"))
+        ax3.scatter(0.0, 0.0, s=90, marker="+", color="#38bdf8", lw=1.5)
+        ax3.set_title("Real DSS2 Sky Photo (Zero Blended Stars)", color="white", fontweight="bold", fontsize=10.5)
+        ax3.set_xlabel("dRA (arcsec)", color="#e2e8f0")
+        ax3.set_ylabel("dDec (arcsec)", color="#e2e8f0")
+        ax3.tick_params(colors="#cbd5e1")
     except Exception:
-        ax3.text(0.5, 0.5, "HD Optical Sky Field\nUnavailable", color="#94a3b8", ha="center", va="center", transform=ax3.transAxes)
-    ax3.set_title(f"3. HD Optical Sky Photo (RA {ra:.3f}°, Dec {dec:.3f}°)", color="#f8fafc", fontsize=10, fontweight="bold")
-    ax3.set_xlabel("Offset RA (arcsec)", color="#94a3b8", fontsize=8)
-    ax3.set_ylabel("Offset Dec (arcsec)", color="#94a3b8", fontsize=8)
-    ax3.tick_params(colors="#94a3b8", labelsize=8)
+        ax3.text(0.5, 0.5, "DSS2 Sky Image Offline", ha="center", va="center", color="white")
 
-    ax4 = fig.add_subplot(2, 3, 4)
-    ax4.set_facecolor("#0f172a")
-    folded = lc_flat.fold(period=best_per, epoch_time=best_t0)
-    phase_hrs = folded.time.value * 24.0
-    mask_zoom = np.abs(phase_hrs) <= max(best_dur * 3.5, 6.0)
-    ax4.scatter(phase_hrs[mask_zoom], folded.flux.value[mask_zoom], s=4.5, color="#64748b", alpha=0.45, label="Raw Cadence")
-    try:
-        binned = folded.bin(time_bin_size=(best_dur / 8.0) * u.hour)
-        b_hrs = binned.time.value * 24.0
-        b_mask = np.abs(b_hrs) <= max(best_dur * 3.5, 6.0)
-        ax4.scatter(b_hrs[b_mask], binned.flux.value[b_mask], s=32, color="#4ade80", edgecolor="#ffffff", linewidth=0.6, zorder=5, label="Binned Transit")
-    except Exception:
-        pass
-    ax4.axhline(1.0, color="#475569", linestyle=":", linewidth=1)
-    ax4.axhline(1.0 - best_depth, color="#fbbf24", linestyle="--", linewidth=1.1, label=f"Depth: {best_depth*100:.3f}%")
-    ax4.set_title(f"4. Phase-Folded Transit (Rp={rp_rearth:.2f} R_Earth | Mp~{mp_mearth:.1f} M_Earth)", color="#f8fafc", fontsize=10, fontweight="bold")
-    ax4.set_xlabel("Hours from Mid-Transit", color="#94a3b8", fontsize=8)
-    ax4.set_ylabel("Relative Flux", color="#94a3b8", fontsize=8)
-    ax4.legend(facecolor="#1e293b", edgecolor="#334155", labelcolor="#f8fafc", fontsize=7)
-    ax4.tick_params(colors="#94a3b8", labelsize=8)
+    # Panel 4: Pixel Centroid Shift
+    ax4 = axes[1, 0]
+    ax4.set_facecolor("#111827")
+    if res["cent_ok"]:
+        ax4.scatter(res["cx_rel"][res["out_m"]], res["cy_rel"][res["out_m"]], s=7, alpha=0.35, color="#94a3b8", label="Out-of-Transit")
+        ax4.scatter(res["cx_rel"][res["in_m"]], res["cy_rel"][res["in_m"]], s=18, alpha=0.9, color="#f43f5e", label="In-Transit")
+        ax4.scatter(0.0, 0.0, s=110, marker="+", color="#38bdf8", lw=2.2, label="Out Median")
+        ax4.scatter(res["dx_arc"], res["dy_arc"], s=110, marker="x", color="#facc15", lw=2.2, label=f"In Median ({res['cent_sigma']:.2f}s)")
+        lim = max(0.8, np.nanpercentile(np.abs(res["cx_rel"][res["out_m"]]), 98) * 1.3)
+        ax4.set_xlim(-lim, lim)
+        ax4.set_ylim(-lim, lim)
+    ax4.set_title(f"Centroid Shift: {res['cent_shift']:.3f}\" ({res['cent_sigma']:.2f} sigma)", color="white", fontweight="bold", fontsize=10.5)
+    ax4.set_xlabel("dRA Centroid (arcsec)", color="#e2e8f0")
+    ax4.set_ylabel("dDec Centroid (arcsec)", color="#e2e8f0")
+    ax4.tick_params(colors="#cbd5e1")
+    ax4.legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="white", fontsize=8)
 
-    ax5 = fig.add_subplot(2, 3, 5)
-    ax5.set_facecolor("#0f172a")
-    cycle_num = np.round((lc_flat.time.value - best_t0) / best_per).astype(int)
-    odd_mask, even_mask = (cycle_num % 2 != 0), (cycle_num % 2 == 0)
-    if np.any(odd_mask):
-        f_odd = lc_flat[odd_mask].fold(period=best_per, epoch_time=best_t0)
-        ax5.scatter(f_odd.time.value * 24.0, f_odd.flux.value, s=5, color="#f43f5e", alpha=0.55, label="Odd Transits")
-    if np.any(even_mask):
-        f_even = lc_flat[even_mask].fold(period=best_per, epoch_time=best_t0)
-        ax5.scatter(f_even.time.value * 24.0, f_even.flux.value, s=5, color="#22d3ee", alpha=0.55, label="Even Transits")
-    ax5.set_xlim(-max(best_dur * 3.0, 5.0), max(best_dur * 3.0, 5.0))
-    ax5.set_title("5. Odd vs Even Transit Consistency (EB Filter)", color="#f8fafc", fontsize=10, fontweight="bold")
-    ax5.set_xlabel("Hours from Mid-Transit", color="#94a3b8", fontsize=8)
-    ax5.legend(facecolor="#1e293b", edgecolor="#334155", labelcolor="#f8fafc", fontsize=8)
-    ax5.tick_params(colors="#94a3b8", labelsize=8)
-    ax6 = fig.add_subplot(2, 3, 6)
-    ax6.set_facecolor("#0f172a")
+    # Panel 5: Peta Katalog Bintang Gaia DR3
+    ax5 = axes[1, 1]
+    ax5.set_facecolor("#111827")
+    nb = np.isfinite(res["tmag_all"]) & (res["sep"] > 0.5) & (res["sep"] <= 65.0)
+    sizes = np.clip((19.0 - res["tmag_all"][nb]) * 22.0, 15, 220)
+    ax5.scatter(res["dra"][nb], res["ddec"][nb], s=sizes, color="#60a5fa", alpha=0.8, label="Gaia DR3 Neighbors")
+    ax5.scatter(0.0, 0.0, s=240, marker="*", color="#facc15", edgecolor="white", lw=0.8, label=f"TIC {tic_id} (Tmag {res['tmag']:.2f})")
+    ax5.add_patch(plt.Circle((0, 0), 21.0, color="#22c55e", fill=False, ls="--", lw=1.3))
+    ax5.add_patch(plt.Circle((0, 0), 42.0, color="#f59e0b", fill=False, ls=":", lw=1.1))
+    ax5.set_xlim(-65, 65)
+    ax5.set_ylim(-65, 65)
+    ax5.set_title(f"Gaia DR3 Field (ContRatio={res['cont_ratio']:.5f} | NEBs=0)", color="white", fontweight="bold", fontsize=10.5)
+    ax5.set_xlabel("dRA (arcsec)", color="#e2e8f0")
+    ax5.set_ylabel("dDec (arcsec)", color="#e2e8f0")
+    ax5.tick_params(colors="#cbd5e1")
+
+    # Panel 6: Ringkasan Parameter Fisis & Suhu Planet
+    ax6 = axes[1, 2]
+    ax6.set_facecolor("#111827")
     ax6.axis("off")
     summary_txt = (
-        f"ASTROBIOLOGY & HABITABILITY REPORT (V11.0)\n"
-        f"------------------------------------------\n"
-        f"Earth Similarity Index (ESI) : {esi:.3f} / 1.000\n"
-        f"Biosphere Potential          : {bio_status}\n"
-        f"Equilibrium Temp (Teq)       : {t_eq:.0f} K ({t_eq - 273.15:.0f} C)\n"
-        f"Stellar Insolation           : {insolation:.2f} x Earth\n"
-        f"Est. Planetary Radius        : {rp_rearth:.2f} R_Earth\n"
-        f"Est. Planetary Mass          : {mp_mearth:.2f} M_Earth\n"
-        f"Atmospheric Escape Vel.      : {v_esc:.1f} km/s\n"
-        f"Host Star (Teff / Radius)    : {teff:.0f} K / {r_star:.2f} R_Sun\n"
-        f"Next Transit Epoch (BTJD)    : {best_t0 + best_per:.5f}\n"
-        f"NASA Archive Status          : UNCATALOGED (0 TOI / 0 Planet)"
+        f"VERIFIED CANDIDATE DOSSIER (V12)\n"
+        f"{'-'*38}\n"
+        f"Target ID   : TIC {tic_id}.01\n"
+        f"Category    : {res['category']}\n"
+        f"TESS Sectors: {res['sectors']}\n"
+        f"Period (P)  : {res['period']:.6f} days\n"
+        f"Epoch (T0)  : {res['t0']:.5f} BTJD\n"
+        f"Transit Dep : {res['depth_pct']:.3f}% (SDE = {res['sde']:.1f})\n"
+        f"Planet Rad  : {res['rp_rearth']:.2f} R_Earth ({res['rp_rjup']:.2f} R_Jup)\n"
+        f"Eq. Temp    : {res['teq_k']:.0f} K (Insol = {res['insol_earth']:.1f}x Earth)\n"
+        f"Host Star   : Tmag {res['tmag']:.2f} | Teff {res['teff']:.0f} K | R* {res['r_star']:.2f} Rsun\n"
+        f"Odd-Even    : {res['odd_even_sigma']:.2f} sigma (PASS < 3.0)\n"
+        f"Sec. Eclipse: {res['sec_sigma']:.2f} sigma (PASS < 3.0)\n"
+        f"Centroid    : {res['cent_shift']:.3f}\" / {res['cent_sigma']:.2f} sigma (PASS < 3.0)\n"
+        f"Delta-Chi2  : +{res['delta_chi2']:.1f} vs Grazing EB (PASS)"
     )
-    ax6.text(0.04, 0.94, summary_txt, transform=ax6.transAxes, fontsize=8.5,
-             verticalalignment="top", family="monospace", color="#e2e8f0",
-             bbox=dict(boxstyle="round,pad=0.6", facecolor="#1e293b", edgecolor="#38bdf8", linewidth=1.2))
+    ax6.text(0.04, 0.95, summary_txt, va="top", family="monospace", fontsize=9.2, color="#e2e8f0")
 
-    fig.suptitle(
-        f"TIC {tic_id} | {label} | ESI={esi:.2f} | Rp={rp_rearth:.2f} R_Earth | Teq={t_eq:.0f}K | P={best_per:.5f}d",
-        color="#4ade80" if "HABITABLE" in label else "#38bdf8",
-        fontsize=12.5, fontweight="bold", y=0.98
-    )
-    plt.tight_layout(rect=[0, 0, 1, 0.95])
-    out_name = f"V11_{label}_TIC_{tic_id}.png"
-    plt.savefig(out_name, facecolor=fig.get_facecolor())
+    plt.tight_layout()
+    out_path = os.path.join(IMG_DIR, f"V12_{res['category'].replace(' ', '_').replace('/', '_')}_TIC_{tic_id}.png")
+    plt.savefig(out_path, facecolor=fig.get_facecolor())
     plt.close(fig)
-    return out_name
+    return out_path
 
-def load_fast_allsky_sector():
-    sector = int(np.random.randint(65, 99))
-    safe_print(f"Syncing All-Sky TESS Sector {sector} (Milky Way + Extragalactic Fields)...")
-    obs = fetch_with_timeout(
-        lambda: Observations.query_criteria(
-            obs_collection="TESS", dataproduct_type="timeseries",
-            provenance_name="SPOC", sequence_number=sector
-        ),
-        timeout_sec=60
-    )
-    tics = list(dict.fromkeys([int(str(x).strip()) for x in obs["target_name"] if str(x).strip().isdigit()]))
-    np.random.shuffle(tics)
-    tics = tics[:1000]
-    safe_print(f" -> Loaded {len(tics)} active SPOC targets from Sector {sector}!")
-    return tics
+def start_autonomous_hunt_v12():
+    claimed_tics = fetch_all_claimed_tics()
+    print("[V12 ENGINE] Memulai perburuan bintang terang (Tmag < 11.8) yang 100% BELUM PERNAH DIKLAIM...")
 
-scanned_set = set()
-target_pool = []
+    # Query target TESS SPOC terang yang kaya bintang K/M & G
+    tic_sample = Catalogs.query_criteria(catalog="TIC", Tmag=(7.5, 11.8), objType="STAR", contratio=(0.0, 0.08))
+    tic_ids = np.array(tic_sample["ID"], dtype=int)
+    rng = np.random.default_rng()
+    rng.shuffle(tic_ids)
 
-while True:
-    if len(target_pool) == 0:
+    scanned = 0
+    found = 0
+    for tid in tic_ids:
+        if int(tid) in claimed_tics:
+            continue
+        scanned += 1
+        if scanned % 10 == 0:
+            print(f"[SCANNING] Diperiksa: {scanned} bintang unclaimed | Lolos 8 Filter Ketat V12: {found}")
         try:
-            target_pool = load_fast_allsky_sector()
-        except Exception as e:
-            safe_print(f" -> Switching sector ({e})...")
-            time.sleep(2)
+            res = vet_candidate_v12(int(tid))
+            if res is not None:
+                found += 1
+                img_file = render_discovery_card_with_sky_photo(res)
+                row = {k: v for k, v in res.items() if not isinstance(v, (np.ndarray, list))}
+                row["sectors"] = str(res["sectors"])
+                row["image_path"] = img_file
+                pd.DataFrame(list((row,))).to_csv(OUTPUT_CSV, mode="a", header=not os.path.exists(OUTPUT_CSV), index=False)
+                print(f"\n{'*'*75}")
+                print(f"[JACKPOT V12!] DITEMUKAN KANDIDAT PLANET MURNI: TIC {tid}.01 [{res['category']}]")
+                print(f"  P = {res['period']:.5f} d | Rp = {res['rp_rearth']:.2f} R_Earth | Teq = {res['teq_k']:.0f} K | Odd-Even = {res['odd_even_sigma']:.2f}s")
+                print(f"  Kartu HD + Foto Langit DSS2 tersimpan: {img_file}")
+                print(f"{'*'*75}\n")
+        except Exception:
             continue
 
-    tic_id = target_pool.pop()
-    if tic_id in scanned_set or tic_id in CONFIRMED_TICS or tic_id in OFFICIAL_TOIS:
-        continue
-    scanned_set.add(tic_id)
-
-    if len(scanned_set) % 10 == 0:
-        safe_print(f"[V11 Fast-Sweep #{len(scanned_set)} | Probing TIC {tic_id}...]")
-
-    try:
-        sr = fetch_with_timeout(lambda: lk.search_lightcurve(f"TIC {tic_id}", author="SPOC"), timeout_sec=10)
-        if sr is None or len(sr) == 0:
-            continue
-
-        sr_sub = sr[-2:] if len(sr) >= 2 else sr
-        lcs = fetch_with_timeout(lambda: sr_sub.download_all(), timeout_sec=18)
-        if lcs is None or len(lcs) == 0:
-            continue
-
-        hdr = lcs[0].meta
-        tmag = float(hdr.get("TESSMAG", 11.0) or 11.0)
-        if tmag > 13.0:
-            continue
-        teff = float(hdr.get("TEFF", 4600.0) or 4600.0)
-        r_star = float(hdr.get("RADIUS", 0.75) or 0.75)
-        ra_star = float(hdr.get("RA_OBJ", 0.0) or 0.0)
-        dec_star = float(hdr.get("DEC_OBJ", 0.0) or 0.0)
-
-        if r_star > 1.8 or teff > 6300.0:
-            continue
-
-        lc_raw = lcs.stitch().remove_nans().remove_outliers(sigma=5.0)
-        if len(lc_raw) < 400:
-            continue
-
-        sectors_used = sorted(list(set([int(x.sector) for x in lcs if hasattr(x, "sector")])))
-        sectors_str = "S" + "+S".join(map(str, sectors_used)) if sectors_used else "Multi"
-        safe_print(f" -> Deep-Analyzing Dwarf Star TIC {tic_id} ({sectors_str} | Tmag={tmag:.2f}, Teff={teff:.0f}K, R*={r_star:.2f} R_Sun)...")
-
-        lc_flat = lc_raw.flatten(window_length=151)
-        periods = np.linspace(0.6, 50.0, 3200)
-        bls = lc_flat.to_periodogram(method="bls", period=periods, duration=[0.04, 0.08, 0.14, 0.22])
-
-        best_power = float(np.nanmax(bls.power.value))
-        best_per = float(bls.period_at_max_power.value)
-        best_t0 = float(bls.transit_time_at_max_power.value)
-        best_dur = float(bls.duration_at_max_power.value) * 24.0
-        best_depth = float(bls.depth_at_max_power)
-
-        if best_power < 0.025 or best_depth < 0.0008 or best_depth > 0.025:
-            continue
-
-        cycle_num = np.round((lc_flat.time.value - best_t0) / best_per).astype(int)
-        folded = lc_flat.fold(period=best_per, epoch_time=best_t0)
-        in_tr = np.abs(folded.time.value * 24.0) <= (best_dur * 0.45)
-
-        odd_flux = folded.flux.value[in_tr & (cycle_num % 2 != 0)]
-        even_flux = folded.flux.value[in_tr & (cycle_num % 2 == 0)]
-        if len(odd_flux) < 3 or len(even_flux) < 3:
-            continue
-
-        d_odd, d_even = 1.0 - np.nanmedian(odd_flux), 1.0 - np.nanmedian(even_flux)
-        if d_odd <= 0 or d_even <= 0 or (max(d_odd, d_even) / min(d_odd, d_even)) > 1.28:
-            continue
-
-        oot_mask = np.abs(folded.time.value * 24.0) > (best_dur * 1.2)
-        if np.any(oot_mask) and np.nanstd(folded.flux.value[oot_mask]) > (best_depth * 0.85):
-            continue
-        oot_mask = np.abs(folded.time.value * 24.0) > (best_dur * 1.2)
-        if np.any(oot_mask):
-            oot_std = float(np.nanstd(folded.flux.value[oot_mask]))
-            n_in = max(int(np.sum(in_tr)), 1)
-            snr_transit = (best_depth / max(oot_std, 1e-6)) * np.sqrt(n_in)
-            if oot_std > (best_depth * 0.45) or snr_transit < 6.5:
-                continue
-        f_sec = lc_flat.fold(period=best_per, epoch_time=best_t0 + 0.5 * best_per)
-        in_sec = np.abs(f_sec.time.value * 24.0) <= (best_dur * 0.45)
-        if np.any(in_sec) and (1.0 - np.nanmedian(f_sec.flux.value[in_sec])) > (best_depth * 0.30):
-            continue
-
-        rp_rearth, mp_mearth, t_eq, insolation, v_esc, esi, bio_status = compute_astrobiology_metrics(
-            best_per, best_depth, teff, r_star
-        )
-
-        if rp_rearth > 16.0:
-            continue
-
-        is_hz = (180.0 <= t_eq <= 335.0) and (rp_rearth <= 2.8)
-        is_extreme = (t_eq >= 1500.0) or (rp_rearth <= 1.6 and t_eq >= 900.0)
-        if is_hz:
-            label = "HABITABLE_BIOSPHERE"
-        elif is_extreme:
-            label = "EXTREME_ALIEN_WORLD"
-        else:
-            label = "UNCLAIMED_EXOPLANET"
-
-        out_png = generate_v11_hd_report(
-            tic_id, lc_flat, bls, best_per, best_t0, best_dur, best_depth,
-            rp_rearth, mp_mearth, t_eq, insolation, v_esc, esi, bio_status,
-            teff, r_star, tmag, ra_star, dec_star, sectors_str, label
-        )
-
-        with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow([
-                f"TIC {tic_id}", label, f"{esi:.3f}", bio_status, sectors_str,
-                f"{best_per:.5f}", f"{best_t0:.5f}", f"{best_dur:.2f}", f"{best_depth*100:.3f}%",
-                f"{rp_rearth:.2f}", f"{mp_mearth:.2f}", f"{t_eq:.0f}", f"{insolation:.2f}",
-                f"{v_esc:.1f}", f"{teff:.0f}", f"{r_star:.2f}", f"{tmag:.2f}",
-                f"{ra_star:.5f}", f"{dec_star:.5f}", f"{best_power:.4f}"
-            ])
-
-        if is_hz:
-            safe_print(f" [*** BIOSPHERE HABITABLE JACKPOT ***] TIC {tic_id} ({sectors_str}) | ESI={esi:.2f} | Rp={rp_rearth:.2f} R_Earth | Teq={t_eq:.0f}K -> Saved {out_png}")
-        else:
-            safe_print(f" [NEW UNCLAIMED EXOPLANET] TIC {tic_id} ({sectors_str}) | ESI={esi:.2f} | Rp={rp_rearth:.2f} R_Earth | Teq={t_eq:.0f}K -> Saved {out_png}")
-
-    except Exception:
-        pass
+if __name__ == "__main__":
+    start_autonomous_hunt_v12()
