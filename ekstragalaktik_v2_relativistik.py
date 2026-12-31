@@ -3,7 +3,10 @@ import socket
 import time as pytime
 import warnings
 warnings.filterwarnings("ignore")
-socket.setdefaulttimeout(25)
+socket.setdefaulttimeout(20)
+import requests
+_s = requests.Session.send
+requests.Session.send = lambda self, r, **kw: _s(self, r, **{**kw, 'timeout': 20})
 
 import numpy as np
 import pandas as pd
@@ -133,13 +136,13 @@ def deep_verify_galaxy(gid, ra_g, dec_g, z_init, tmag):
     if is_claimed:
         return None
 
-    # Benteng 1: Tail Persistence Check (4.5 - 10 hari pasca puncak tetap >= 4.5 sigma & +3% boost)
-    tail_mask = (t >= peak_time + 4.5) & (t <= peak_time + 10.0)
+    # Benteng 1: Tail Persistence Check (3.8 - 10 hari pasca puncak tetap >= 3.8 sigma & +3% boost)
+    tail_mask = (t >= peak_time + 3.8) & (t <= peak_time + 10.0)
     if np.sum(tail_mask) < 6:
         return None
     tail_snr = float(np.nanmedian(snr_curve[tail_mask]))
     tail_boost = float(np.nanmedian((f_smooth[tail_mask] - base_med) / base_med))
-    if tail_snr < 4.5 or tail_boost < 0.03:
+    if tail_snr < 3.8 or tail_boost < 0.03:
         return None
 
     # Benteng 2: Asimetri Fast-Rise vs Slow-Decay (menolak pantulan segitiga simetris satelit!)
@@ -183,7 +186,7 @@ def deep_verify_galaxy(gid, ra_g, dec_g, z_init, tmag):
         r2_sn = -1.0
 
     try:
-        popt_tde, _ = curve_fit(lambda x, a, t0: a * ((1.0 + x / t0) ** (-5.0 / 3.0)), t_post, y_post, p0=(y_post[0], 16.0), bounds=((0.001, 4.5), (10.0, 180.0)), maxfev=3000)
+        popt_tde, _ = curve_fit(lambda x, a, t0: a * ((1.0 + x / t0) ** (-5.0 / 3.0)), t_post, y_post, p0=(y_post[0], 16.0), bounds=((0.001, 3.8), (10.0, 180.0)), maxfev=3000)
         r2_tde = 1.0 - float(np.sum((y_post - popt_tde[0] * ((1.0 + t_post / popt_tde[1]) ** (-5.0 / 3.0))) ** 2)) / ss_tot
     except Exception:
         r2_tde = -1.0

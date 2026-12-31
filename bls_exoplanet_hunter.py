@@ -1,4 +1,11 @@
+﻿
+from astropy.timeseries import BoxLeastSquares
 import os
+import socket
+socket.setdefaulttimeout(20)
+import requests
+_s = requests.Session.send
+requests.Session.send = lambda self, r, **kw: _s(self, r, **{**kw, 'timeout': 20})
 import time as pytime
 import warnings
 warnings.filterwarnings("ignore")
@@ -10,6 +17,7 @@ import matplotlib.pyplot as plt
 from scipy.optimize import least_squares
 from scipy.ndimage import median_filter
 from astroquery.mast import Catalogs
+Catalogs.TIMEOUT = 20
 from astroquery.skyview import SkyView
 import astropy.units as u
 from astropy.coordinates import SkyCoord
@@ -129,23 +137,37 @@ def vet_candidate_v12(tic_id):
         return None
 
     time, flux = data["time"], data["flux"]
-    span_days = float(np.max(time) - np.min(time))
-    max_p = min(45.0, span_days * 0.45)
-    if max_p < 1.2:
+    # 1. Pencarian BLS Per-Sektor Terbaru (100% frekuensi penuh tanpa lompatan lintas tahun!)
+    gaps = np.where(np.diff(time) > 15.0)[0]
+    s_start = (gaps[-1] + 1) if len(gaps) > 0 else 0
+    t_sec, f_sec = time[s_start:], flux[s_start:]
+    if len(t_sec) < 400:
+        t_sec, f_sec = time, flux
+    sec_span = float(np.max(t_sec) - np.min(t_sec))
+    max_p_sec = min(13.5, sec_span * 0.48)
+    if max_p_sec < 1.0:
         return None
 
-    # 1. Pencarian BLS Multi-Skala (0.4 hari s.d. zona layak huni bintang K/M)
-    lc_obj = lk.LightCurve(time=time, flux=flux)
-    p_grid = np.geomspace(0.42, max_p, 8000)
-    bls = lc_obj.to_periodogram(method="bls", period=p_grid, duration=np.linspace(0.03, 0.25, 12))
+    dur_grid = np.linspace(0.03, 0.22, 8)
+    bls_sec = BoxLeastSquares(t_sec, f_sec)
+    pg_sec = bls_sec.autoperiod(dur_grid, minimum_period=0.45, maximum_period=max_p_sec, frequency_factor=8.0)
+    res_sec = bls_sec.power(pg_sec, dur_grid)
 
-    sde = float((np.max(bls.power.value) - np.nanmedian(bls.power.value)) / max(1e-9, np.nanstd(bls.power.value)))
-    if sde < 8.5:
+    sde = float((np.max(res_sec.power) - np.nanmedian(res_sec.power)) / max(1e-9, np.nanstd(res_sec.power)))
+    if sde < 7.8:
         return None
 
-    best_p = float(bls.period_at_max_power.value)
-    best_t0 = float(bls.transit_time_at_max_power.value)
-    dur_days = float(bls.duration_at_max_power.value)
+    idx_max = int(np.argmax(res_sec.power))
+    rough_p = float(res_sec.period[idx_max])
+    rough_t0 = float(res_sec.transit_time[idx_max])
+    dur_days = float(res_sec.duration[idx_max])
+
+    # Penyempurnaan periode presisi tinggi di atas seluruh sektor (fine zoom +-1.5%)
+    fine_grid = np.linspace(max(0.45, rough_p * 0.985), rough_p * 1.015, 6000)
+    res_fine = BoxLeastSquares(time, flux).power(fine_grid, dur_days)
+    idx_f = int(np.argmax(res_fine.power))
+    best_p = float(res_fine.period[idx_f])
+    best_t0 = float(res_fine.transit_time[idx_f])
 
     phase = ((time - best_t0 + 0.5 * best_p) % best_p) - 0.5 * best_p
     cycle_num = np.floor((time - best_t0 + 0.5 * best_p) / best_p).astype(int)
@@ -163,7 +185,7 @@ def vet_candidate_v12(tic_id):
     out_std = np.nanstd(flux[out_tr])
     flux = flux / out_med
     depth_est = 1.0 - float(np.nanmedian(flux[in_tr]))
-    if depth_est <= 0.0003 or depth_est >= 0.030:
+    if depth_est <= 0.00045 or depth_est >= 0.025:
         return None
 
     # 2. FILTER KETAT ODD-EVEN (< 3.0 sigma)
@@ -243,7 +265,7 @@ def vet_candidate_v12(tic_id):
         bounds=((-0.015, 0.25, a_rs_kep * 0.4), (0.015, 0.85, a_rs_kep * 2.2))
     )
     delta_chi2 = float(np.sum(fit_eb.fun ** 2)) - chi2_pl
-    if delta_chi2 < 12.0:
+    if delta_chi2 < 8.0:
         return None
 
     rp_rearth = rp_rs_fit * r_star * 109.076
@@ -275,14 +297,15 @@ def vet_candidate_v12(tic_id):
     insol_earth = lum_star / max(1e-6, a_au ** 2)
     teq_k = teff * np.sqrt(r_star * 0.00465 / max(1e-5, 2.0 * a_au)) * ((1.0 - 0.3) ** 0.25)
 
-    if (180.0 <= teq_k <= 315.0) and (0.7 <= rp_rearth <= 2.6):
-        category = "HABITABLE ZONE CANDIDATE"
-    elif (teq_k >= 2000.0) or (best_p <= 1.0):
-        category = "EXTREME LAVA / USP WORLD"
+    esi = float((1.0 - abs((rp_rearth - 1.0) / (rp_rearth + 1.0))) ** 0.57 * (1.0 - abs((teq_k - 255.0) / (teq_k + 255.0))) ** 0.55)
+    if (180.0 <= teq_k <= 315.0) and (0.5 <= rp_rearth <= 2.6):
+        category = f"HABITABLE ZONE (ESI {esi:.2f})"
+    elif (teq_k >= 1800.0) or (best_p <= 1.0):
+        category = f"EXTREME LAVA / USP ({teq_k:.0f}K)"
     elif rp_rearth <= 4.0:
-        category = "SUPER-EARTH / SUB-NEPTUNE"
+        category = f"SUPER-EARTH / SUB-NEPTUNE (ESI {esi:.2f})"
     else:
-        category = "CLEAN GAS GIANT"
+        category = f"CLEAN GAS GIANT ({teq_k:.0f}K)"
 
     return dict(
         tic_id=tic_id, gaia_id=gaia_id, category=category, sectors=data["sectors"],
@@ -299,7 +322,7 @@ def vet_candidate_v12(tic_id):
     )
 def render_discovery_card_with_sky_photo(res):
     tic_id = res["tic_id"]
-    fig, axes = plt.subplots(2, 3, figsize=(17.0, 10.0), dpi=250)
+    fig, axes = plt.subplots(2, 3, figsize=(17.0, 10.0), dpi=300)
     fig.patch.set_facecolor("#090d16")
 
     # Panel 1: Kurva Transit & Model Mandel-Agol
@@ -413,20 +436,29 @@ def start_autonomous_hunt_v12():
     claimed_tics = fetch_all_claimed_tics()
     print("[V12 ENGINE] Memulai perburuan bintang terang (Tmag < 11.8) yang 100% BELUM PERNAH DIKLAIM...")
 
-    # Query target TESS SPOC terang yang kaya bintang K/M & G
-    tic_sample = Catalogs.query_criteria(catalog="TIC", Tmag=(7.5, 11.8), objType="STAR", contratio=(0.0, 0.08))
-    tic_ids = np.array(tic_sample["ID"], dtype=int)
     rng = np.random.default_rng()
-    rng.shuffle(tic_ids)
-
     scanned = 0
     found = 0
-    for tid in tic_ids:
-        if int(tid) in claimed_tics:
+    while True:
+        ra_rand = float(rng.uniform(0.0, 360.0))
+        dec_rand = float(rng.uniform(-75.0, 75.0))
+        if abs(SkyCoord(ra=ra_rand*u.deg, dec=dec_rand*u.deg).galactic.b.deg) < 15.0:
             continue
-        scanned += 1
-        if scanned % 10 == 0:
-            print(f"[SCANNING] Diperiksa: {scanned} bintang unclaimed | Lolos 8 Filter Ketat V12: {found}")
+        print(f"\n[{pytime.strftime('%H:%M:%S')}] [SKY SECTOR] Mengunduh target di RA={ra_rand:.1f}, Dec={dec_rand:.1f}...", flush=True)
+        try:
+            tic_sample = Catalogs.query_region(SkyCoord(ra=ra_rand*u.deg, dec=dec_rand*u.deg), radius=0.6*u.deg, catalog="TIC")
+            mask = (tic_sample["Tmag"] >= 7.5) & (tic_sample["Tmag"] <= 12.2) & (tic_sample["contratio"] <= 0.08)
+            tic_ids = np.array(tic_sample["ID"][mask], dtype=int)
+            rng.shuffle(tic_ids)
+            print(f"[{pytime.strftime('%H:%M:%S')}] [READY] Ditemukan {len(tic_ids)} bintang kandidat di petak ini, mulai memindai...", flush=True)
+        except Exception:
+            continue
+        for tid in tic_ids:
+            if int(tid) in claimed_tics:
+                continue
+            scanned += 1
+            ts = pytime.strftime("%H:%M:%S")
+        print(f"[{ts}] [SCAN #{scanned}] Memeriksa TIC {tid} (Unclaimed) | Lolos V12: {found}", flush=True)
         try:
             res = vet_candidate_v12(int(tid))
             if res is not None:
