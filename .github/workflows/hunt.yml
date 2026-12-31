@@ -1,0 +1,42 @@
+name: NASA Autonomous Deep Space Hunt (Jalur 1 & Jalur 2)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dual-hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Astronomy & Relativistic Libraries
+        run: |
+          pip install --upgrade pip
+          pip install numpy pandas scipy matplotlib astropy astroquery lightkurve requests
+
+      - name: Run Jalur 1 (Exoplanet) & Jalur 2 (Extragalactic) in Parallel
+        run: |
+          timeout 20400 python -u bls_exoplanet_hunter.py &
+          PID1=$!
+          timeout 20400 python -u ekstragalaktik_v2_relativistik.py &
+          PID2=$!
+          wait $PID1 || true
+          wait $PID2 || true
+
+      - name: Auto-Commit & Push Discoveries to GitHub
+        run: |
+          git config user.name "Hendika Arif M. (Autonomous Bot)"
+          git config user.email "actions@github.com"
+          git add v12_discovery_cards extragalactic_discoveries_v2 *.csv || true
+          git diff --staged --quiet || (git commit -m "Auto-save new cosmic discoveries from Cloud Hunt" && git push)
